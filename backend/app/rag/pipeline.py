@@ -1,54 +1,113 @@
-from typing import Literal, TypedDict, List, Optional
-import os
-from dotenv import load_dotenv
+"""Self-reflective LangGraph RAG pipeline with full async execution and native streaming."""
+
+from __future__ import annotations
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Literal, TypedDict
+
 from langchain.chat_models import init_chat_model
-from langgraph.graph import StateGraph, END
+from langgraph.config import get_stream_writer
+from langgraph.graph import END, StateGraph
 from pydantic import BaseModel, Field
 
-from app.rag.retrieval import retrieve_documents, step_back_expand, generate_hypothetical_document
-from app.agent.tools import emit_rag_step
+import app.rag.retrieval as retrieval_module
+from app.core.config import get_settings
 
-load_dotenv()
+_grader_model = None
+_router_model = None
 
-API_KEY = os.getenv("ARK_API_KEY")
-MODEL = os.getenv("MODEL")
-BASE_URL = os.getenv("BASE_URL")
-GRADE_MODEL = os.getenv("GRADE_MODEL", os.getenv("MODEL"))
+TOP_K = 5
 
-_grader_model = None #评估模型
-_router_model = None #路由模型
+
+def _emit_step(icon: str, label: str, detail: str = "") -> None:
+    """Emit a structured RAG step event via LangGraph's native custom stream writer."""
+    try:
+        writer = get_stream_writer()
+    except Exception:
+        return
+    if writer is not None:
+        try:
+            writer({"type": "rag_step", "step": {"icon": icon, "label": label, "detail": detail}})
+        except Exception:
+            pass
 
 
 def _get_grader_model():
     global _grader_model
-    if not API_KEY or not GRADE_MODEL:
+    settings = get_settings()
+    grade_model = settings.resolved_grade_model
+    if not settings.ark_api_key or not grade_model:
         return None
     if _grader_model is None:
         _grader_model = init_chat_model(
-            model=GRADE_MODEL,
+            model=grade_model,
             model_provider="openai",
-            api_key=API_KEY,
-            base_url=BASE_URL,
-            temperature=0, #评判任务需要确定性，不需要随机性
-            stream_usage=True, #传这个参数。用于计费和监控。
+            api_key=settings.ark_api_key,
+            base_url=settings.base_url or None,
+            temperature=0,
+            stream_usage=True,
         )
     return _grader_model
 
 
 def _get_router_model():
     global _router_model
-    if not API_KEY or not MODEL:
+    settings = get_settings()
+    if not settings.ark_api_key or not settings.model:
         return None
     if _router_model is None:
         _router_model = init_chat_model(
-            model=MODEL,
+            model=settings.model,
             model_provider="openai",
-            api_key=API_KEY,
-            base_url=BASE_URL,
-            temperature=0, #评判任务需要确定性，不需要随机性
-            stream_usage=True, #传这个参数。用于计费和监控。
+            api_key=settings.ark_api_key,
+            base_url=settings.base_url or None,
+            temperature=0,
+            stream_usage=True,
         )
     return _router_model
+
+
+async def _aretrieve_documents(query: str, top_k: int = TOP_K, *, collection_name: str) -> dict[str, Any]:
+    aretrieve = getattr(retrieval_module, "aretrieve_documents", None)
+    if callable(aretrieve):
+        return await aretrieve(query, top_k=top_k, collection_name=collection_name)
+    return await asyncio.to_thread(
+        retrieval_module.retrieve_documents,
+        query,
+        top_k=top_k,
+        collection_name=collection_name,
+    )
+
+
+async def _arerank_documents(
+    query: str,
+    docs: list[dict[str, Any]],
+    top_k: int = TOP_K,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    arerank = getattr(retrieval_module, "arerank_documents", None)
+    if callable(arerank):
+        return await arerank(query=query, docs=docs, top_k=top_k)
+    sync_rerank = getattr(retrieval_module, "_rerank_documents", None) or getattr(
+        retrieval_module, "rerank_documents", None
+    )
+    if callable(sync_rerank):
+        return await asyncio.to_thread(sync_rerank, query=query, docs=docs, top_k=top_k)
+    return docs[:top_k], {"rerank_enabled": False, "rerank_applied": False}
+
+
+async def _astep_back_expand(query: str) -> dict[str, Any]:
+    astep_back = getattr(retrieval_module, "astep_back_expand", None)
+    if callable(astep_back):
+        return await astep_back(query)
+    return await asyncio.to_thread(retrieval_module.step_back_expand, query)
+
+
+async def _agenerate_hypothetical_document(query: str) -> str:
+    ahyde = getattr(retrieval_module, "agenerate_hypothetical_document", None)
+    if callable(ahyde):
+        return await ahyde(query)
+    return await asyncio.to_thread(retrieval_module.generate_hypothetical_document, query)
 
 
 GRADE_PROMPT = (
@@ -78,21 +137,19 @@ class RAGState(TypedDict):
     question: str
     query: str
     context: str
-    docs: List[dict]
-    route: Optional[str]
+    docs: list[dict[str, Any]]
+    route: str | None
     collection_name: str
-    expansion_type: Optional[str]
-    expanded_query: Optional[str]
-    step_back_question: Optional[str]
-    step_back_answer: Optional[str]
-    hypothetical_doc: Optional[str]
-    rag_trace: Optional[dict]
+    expansion_type: str | None
+    expanded_query: str | None
+    step_back_question: str | None
+    step_back_answer: str | None
+    hypothetical_doc: str | None
+    rag_trace: dict[str, Any] | None
 
 
-def _format_docs(docs: List[dict]) -> str:
-    '''
-    纯文本格式化逻辑，不在主流程里写拼接。函数式思维——输入 docs 列表，输出 LLM 能消费的格式化文本。
-    '''
+def _format_docs(docs: list[dict[str, Any]]) -> str:
+    """Format retrieved chunks into an LLM-ready context string."""
     if not docs:
         return ""
     chunks = []
@@ -104,26 +161,62 @@ def _format_docs(docs: List[dict]) -> str:
     return "\n\n---\n\n".join(chunks)
 
 
-def retrieve_initial(state: RAGState) -> RAGState:
+def _dedupe_docs(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplicate retrieved chunks by chunk_id or (filename, page_number, text)."""
+    deduped: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_content: set[tuple[Any, Any, Any]] = set()
+    for item in docs:
+        chunk_id = str(item.get("chunk_id") or "").strip()
+        content_key = (item.get("filename"), item.get("page_number"), item.get("text"))
+        if (chunk_id and chunk_id in seen_ids) or content_key in seen_content:
+            continue
+        if chunk_id:
+            seen_ids.add(chunk_id)
+        seen_content.add(content_key)
+        deduped.append(dict(item))
+    return deduped
+
+
+def _route_after_initial(state: RAGState) -> str:
+    """Short-circuit directly to rewrite_question when initial retrieval yields 0 docs."""
+    if len(state.get("docs") or []) == 0:
+        return "rewrite_question"
+    return "grade_documents"
+
+
+async def retrieve_initial(state: RAGState) -> dict[str, Any]:
     query = state["question"]
-    emit_rag_step(
-    "🔍", 
-    "正在检索知识库...", 
-    f"查询: {query[:50]}"
+    _emit_step("🔍", "正在检索知识库...", f"查询: {query[:50]}")
+    retrieved = await _aretrieve_documents(
+        query,
+        top_k=TOP_K,
+        collection_name=state["collection_name"],
     )
-    retrieved = retrieve_documents(query, top_k=5, collection_name=state["collection_name"])
     results = retrieved.get("docs", [])
-    # 如果检索返回 0 条,短路重写，不评分
+    # 0-result short-circuit: route directly to rewrite_question without calling grader LLM
     if not results:
+        _emit_step("⚠️", "初始检索无结果，直接重写查询")
         return {
+            "query": query,
             "route": "rewrite_question",
             "docs": [],
             "context": "",
-            "rag_trace": {"query": query, "retrieval_stage": "initial", "retrieved_chunks": []},
+            "rag_trace": {
+                "tool_used": True,
+                "tool_name": "search_knowledge_base",
+                "query": query,
+                "expanded_query": query,
+                "retrieval_stage": "initial",
+                "retrieved_chunks": [],
+                "initial_retrieved_chunks": [],
+                "rewrite_needed": True,
+            },
         }
+
     retrieve_meta = retrieved.get("meta", {})
     context = _format_docs(results)
-    emit_rag_step(
+    _emit_step(
         "🧱",
         "三级分块检索",
         (
@@ -131,7 +224,7 @@ def retrieve_initial(state: RAGState) -> RAGState:
             f"候选 {retrieve_meta.get('candidate_k', 0)}"
         ),
     )
-    emit_rag_step(
+    _emit_step(
         "🧩",
         "Auto-merging 合并",
         (
@@ -140,10 +233,11 @@ def retrieve_initial(state: RAGState) -> RAGState:
             f"替换片段: {retrieve_meta.get('auto_merge_replaced_chunks', 0)}"
         ),
     )
-    emit_rag_step(
-        "✅", 
-        f"检索完成，找到 {len(results)} 个片段", 
-        f"模式: {retrieve_meta.get('retrieval_mode', 'hybrid')}")
+    _emit_step(
+        "✅",
+        f"检索完成，找到 {len(results)} 个片段",
+        f"模式: {retrieve_meta.get('retrieval_mode', 'hybrid')}",
+    )
     rag_trace = {
         "tool_used": True,
         "tool_name": "search_knowledge_base",
@@ -174,44 +268,44 @@ def retrieve_initial(state: RAGState) -> RAGState:
     }
 
 
-def grade_documents_node(state: RAGState) -> RAGState:
+async def grade_documents_node(state: RAGState) -> dict[str, Any]:
     grader = _get_grader_model()
-    emit_rag_step("📊", "正在评估文档相关性...")
+    _emit_step("📊", "正在评估文档相关性...")
     if not grader:
-        # 为什么没 grader 就走 rewrite？ 宁可多余地重写一次查询，也不要拿着不相关的检索结果去生成答案（用户收到的答复会是无意义的幻觉）。这是一种"安全偏向"——在信息不足时选择保守行为。
         grade_update = {
             "grade_score": "unknown",
             "grade_route": "rewrite_question",
             "rewrite_needed": True,
         }
-        rag_trace = state.get("rag_trace", {}) or {}
+        rag_trace = dict(state.get("rag_trace") or {})
         rag_trace.update(grade_update)
         return {"route": "rewrite_question", "rag_trace": rag_trace}
+
     question = state["question"]
     context = state.get("context", "")
     prompt = GRADE_PROMPT.format(question=question, context=context)
-    response = grader.with_structured_output(GradeDocuments).invoke(
+    response = await grader.with_structured_output(GradeDocuments).ainvoke(
         [{"role": "user", "content": prompt}]
     )
     score = (response.binary_score or "").strip().lower()
     route = "generate_answer" if score == "yes" else "rewrite_question"
     if route == "generate_answer":
-        emit_rag_step("✅", "文档相关性评估通过", f"评分: {score}")
+        _emit_step("✅", "文档相关性评估通过", f"评分: {score}")
     else:
-        emit_rag_step("⚠️", "文档相关性不足，将重写查询", f"评分: {score}")
+        _emit_step("⚠️", "文档相关性不足，将重写查询", f"评分: {score}")
     grade_update = {
         "grade_score": score,
         "grade_route": route,
         "rewrite_needed": route == "rewrite_question",
     }
-    rag_trace = state.get("rag_trace", {}) or {}
+    rag_trace = dict(state.get("rag_trace") or {})
     rag_trace.update(grade_update)
     return {"route": route, "rag_trace": rag_trace}
 
 
-def rewrite_question_node(state: RAGState) -> RAGState:
+async def rewrite_question_node(state: RAGState) -> dict[str, Any]:
     question = state["question"]
-    emit_rag_step("✏️", "正在重写查询...")
+    _emit_step("✏️", "正在重写查询...")
     router = _get_router_model()
     strategy = "step_back"
     if router:
@@ -223,7 +317,7 @@ def rewrite_question_node(state: RAGState) -> RAGState:
             f"用户问题：{question}"
         )
         try:
-            decision = router.with_structured_output(RewriteStrategy).invoke(
+            decision = await router.with_structured_output(RewriteStrategy).ainvoke(
                 [{"role": "user", "content": prompt}]
             )
             strategy = decision.strategy
@@ -235,22 +329,32 @@ def rewrite_question_node(state: RAGState) -> RAGState:
     step_back_answer = ""
     hypothetical_doc = ""
 
-    if strategy in ("step_back", "complex"):
-        emit_rag_step("🧠", f"使用策略: {strategy}", "生成退步问题")
-        step_back = step_back_expand(question)
+    if strategy == "complex":
+        _emit_step("🧠", f"使用策略: {strategy}", "并行生成退步问题与 HyDE 假设文档")
+        step_back, hypothetical_doc = await asyncio.gather(
+            _astep_back_expand(question),
+            _agenerate_hypothetical_document(question),
+        )
         step_back_question = step_back.get("step_back_question", "")
         step_back_answer = step_back.get("step_back_answer", "")
         expanded_query = step_back.get("expanded_query", question)
+    elif strategy == "step_back":
+        _emit_step("🧠", f"使用策略: {strategy}", "生成退步问题")
+        step_back = await _astep_back_expand(question)
+        step_back_question = step_back.get("step_back_question", "")
+        step_back_answer = step_back.get("step_back_answer", "")
+        expanded_query = step_back.get("expanded_query", question)
+    elif strategy == "hyde":
+        _emit_step("📝", "HyDE 假设性文档生成中...")
+        hypothetical_doc = await _agenerate_hypothetical_document(question)
 
-    if strategy in ("hyde", "complex"):
-        emit_rag_step("📝", "HyDE 假设性文档生成中...")
-        hypothetical_doc = generate_hypothetical_document(question)
-
-    rag_trace = state.get("rag_trace", {}) or {}
-    rag_trace.update({
-        "rewrite_strategy": strategy,
-        "rewrite_query": expanded_query,
-    })
+    rag_trace = dict(state.get("rag_trace") or {})
+    rag_trace.update(
+        {
+            "rewrite_strategy": strategy,
+            "rewrite_query": expanded_query,
+        }
+    )
 
     return {
         "expansion_type": strategy,
@@ -262,16 +366,66 @@ def rewrite_question_node(state: RAGState) -> RAGState:
     }
 
 
-def retrieve_expanded(state: RAGState) -> RAGState:
+async def retrieve_expanded(state: RAGState) -> dict[str, Any]:
     strategy = state.get("expansion_type") or "step_back"
-    emit_rag_step("🔄", "使用扩展查询重新检索...", f"策略: {strategy}")
-    # 为什么要提前声明这么多变量？因为这个节点里最多会调两次 retrieve_documents（HyDE + Step-back），每次调用都返回自己的 meta。需要合并它们——对同一个字段，两路的合并方式不同
-    results: List[dict] = []
+    _emit_step("🔄", "使用扩展查询重新检索...", f"策略: {strategy}")
+
+    collection_name = state["collection_name"]
+    original_question = state["question"]
+
+    async def _run_hyde_path() -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
+        hypothetical_doc = state.get("hypothetical_doc") or await _agenerate_hypothetical_document(
+            original_question
+        )
+        retrieved = await _aretrieve_documents(
+            hypothetical_doc or original_question,
+            top_k=TOP_K,
+            collection_name=collection_name,
+        )
+        meta = retrieved.get("meta", {})
+        _emit_step(
+            "🧱",
+            "HyDE 三级检索",
+            (
+                f"L{meta.get('leaf_retrieve_level', 3)} 召回，"
+                f"候选 {meta.get('candidate_k', 0)}，"
+                f"合并替换 {meta.get('auto_merge_replaced_chunks', 0)}"
+            ),
+        )
+        return "hyde", retrieved.get("docs", []), meta
+
+    async def _run_stepback_path() -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
+        expanded_query = state.get("expanded_query") or original_question
+        retrieved = await _aretrieve_documents(
+            expanded_query,
+            top_k=TOP_K,
+            collection_name=collection_name,
+        )
+        meta = retrieved.get("meta", {})
+        _emit_step(
+            "🧱",
+            "Step-back 三级检索",
+            (
+                f"L{meta.get('leaf_retrieve_level', 3)} 召回，"
+                f"候选 {meta.get('candidate_k', 0)}，"
+                f"合并替换 {meta.get('auto_merge_replaced_chunks', 0)}"
+            ),
+        )
+        return "step_back", retrieved.get("docs", []), meta
+
+    if strategy == "complex":
+        path_outputs = list(await asyncio.gather(_run_hyde_path(), _run_stepback_path()))
+    elif strategy == "hyde":
+        path_outputs = [await _run_hyde_path()]
+    else:
+        path_outputs = [await _run_stepback_path()]
+
+    results: list[dict[str, Any]] = []
     rerank_applied_any = False
     rerank_enabled_any = False
     rerank_model = None
     rerank_endpoint = None
-    rerank_errors = []
+    rerank_errors: list[str] = []
     retrieval_mode = None
     candidate_k = None
     leaf_retrieve_level = None
@@ -281,105 +435,82 @@ def retrieve_expanded(state: RAGState) -> RAGState:
     auto_merge_replaced_chunks = 0
     auto_merge_steps = 0
 
-    if strategy in ("hyde", "complex"):
-        hypothetical_doc = state.get("hypothetical_doc") or generate_hypothetical_document(state["question"]) #万一 rewrite_question_node 异常没产出假设文档，这里再紧急生成一次，不阻塞管道。
-        retrieved_hyde = retrieve_documents(hypothetical_doc, top_k=5, collection_name=state["collection_name"])
-        results.extend(retrieved_hyde.get("docs", []))
-        hyde_meta = retrieved_hyde.get("meta", {})
-        emit_rag_step(
-            "🧱",
-            "HyDE 三级检索",
-            (
-                f"L{hyde_meta.get('leaf_retrieve_level', 3)} 召回，"
-                f"候选 {hyde_meta.get('candidate_k', 0)}，"
-                f"合并替换 {hyde_meta.get('auto_merge_replaced_chunks', 0)}"
-            ),
+    for path_name, path_docs, meta in path_outputs:
+        results.extend(path_docs)
+        rerank_applied_any = rerank_applied_any or bool(meta.get("rerank_applied"))
+        rerank_enabled_any = rerank_enabled_any or bool(meta.get("rerank_enabled"))
+        rerank_model = rerank_model or meta.get("rerank_model")
+        rerank_endpoint = rerank_endpoint or meta.get("rerank_endpoint")
+        if meta.get("rerank_error"):
+            rerank_errors.append(f"{path_name}:{meta.get('rerank_error')}")
+        retrieval_mode = retrieval_mode or meta.get("retrieval_mode")
+        candidate_k = candidate_k or meta.get("candidate_k")
+        leaf_retrieve_level = leaf_retrieve_level or meta.get("leaf_retrieve_level")
+        auto_merge_enabled = (
+            auto_merge_enabled if auto_merge_enabled is not None else meta.get("auto_merge_enabled")
         )
-        rerank_applied_any = rerank_applied_any or bool(hyde_meta.get("rerank_applied"))
-        rerank_enabled_any = rerank_enabled_any or bool(hyde_meta.get("rerank_enabled"))
-        rerank_model = rerank_model or hyde_meta.get("rerank_model")
-        rerank_endpoint = rerank_endpoint or hyde_meta.get("rerank_endpoint")
-        if hyde_meta.get("rerank_error"):
-            rerank_errors.append(f"hyde:{hyde_meta.get('rerank_error')}")
-        retrieval_mode = retrieval_mode or hyde_meta.get("retrieval_mode")
-        candidate_k = candidate_k or hyde_meta.get("candidate_k")
-        leaf_retrieve_level = leaf_retrieve_level or hyde_meta.get("leaf_retrieve_level")
-        auto_merge_enabled = auto_merge_enabled if auto_merge_enabled is not None else hyde_meta.get("auto_merge_enabled")
-        auto_merge_applied = auto_merge_applied or bool(hyde_meta.get("auto_merge_applied"))
-        auto_merge_threshold = auto_merge_threshold or hyde_meta.get("auto_merge_threshold")
-        auto_merge_replaced_chunks += int(hyde_meta.get("auto_merge_replaced_chunks") or 0)
-        auto_merge_steps += int(hyde_meta.get("auto_merge_steps") or 0)
+        auto_merge_applied = auto_merge_applied or bool(meta.get("auto_merge_applied"))
+        auto_merge_threshold = auto_merge_threshold or meta.get("auto_merge_threshold")
+        auto_merge_replaced_chunks += int(meta.get("auto_merge_replaced_chunks") or 0)
+        auto_merge_steps += int(meta.get("auto_merge_steps") or 0)
 
-    if strategy in ("step_back", "complex"):
-        expanded_query = state.get("expanded_query") or state["question"]
-        retrieved_stepback = retrieve_documents(expanded_query, top_k=5, collection_name=state["collection_name"])
-        results.extend(retrieved_stepback.get("docs", []))
-        step_meta = retrieved_stepback.get("meta", {})
-        emit_rag_step(
-            "🧱",
-            "Step-back 三级检索",
-            (
-                f"L{step_meta.get('leaf_retrieve_level', 3)} 召回，"
-                f"候选 {step_meta.get('candidate_k', 0)}，"
-                f"合并替换 {step_meta.get('auto_merge_replaced_chunks', 0)}"
-            ),
-        )
-        rerank_applied_any = rerank_applied_any or bool(step_meta.get("rerank_applied"))
-        rerank_enabled_any = rerank_enabled_any or bool(step_meta.get("rerank_enabled"))
-        rerank_model = rerank_model or step_meta.get("rerank_model")
-        rerank_endpoint = rerank_endpoint or step_meta.get("rerank_endpoint")
-        if step_meta.get("rerank_error"):
-            rerank_errors.append(f"step_back:{step_meta.get('rerank_error')}")
-        retrieval_mode = retrieval_mode or step_meta.get("retrieval_mode")
-        candidate_k = candidate_k or step_meta.get("candidate_k")
-        leaf_retrieve_level = leaf_retrieve_level or step_meta.get("leaf_retrieve_level")
-        auto_merge_enabled = auto_merge_enabled if auto_merge_enabled is not None else step_meta.get("auto_merge_enabled")
-        auto_merge_applied = auto_merge_applied or bool(step_meta.get("auto_merge_applied"))
-        auto_merge_threshold = auto_merge_threshold or step_meta.get("auto_merge_threshold")
-        auto_merge_replaced_chunks += int(step_meta.get("auto_merge_replaced_chunks") or 0)
-        auto_merge_steps += int(step_meta.get("auto_merge_steps") or 0)
-
-    deduped = []
-    seen = set()
-    for item in results:
-        key = (item.get("filename"), item.get("page_number"), item.get("text"))
-        if key in seen:
-            continue
-        seen.add(key)
-        deduped.append(item)
-
-    # 扩展阶段可能合并了多路召回（如 hyde + step_back），
-    # 这里统一重排展示名次，避免出现 1,2,3,4,5,4,5 这类重复名次。
+    deduped = _dedupe_docs(results)
     for idx, item in enumerate(deduped, 1):
         item["rrf_rank"] = idx
 
-    context = _format_docs(deduped)
-    emit_rag_step("✅", f"扩展检索完成，共 {len(deduped)} 个片段")
-    rag_trace = state.get("rag_trace", {}) or {}
-    rag_trace.update({
-        "expanded_query": state.get("expanded_query") or state["question"],
-        "step_back_question": state.get("step_back_question", ""),
-        "step_back_answer": state.get("step_back_answer", ""),
-        "hypothetical_doc": state.get("hypothetical_doc", ""),
-        "expansion_type": strategy,
-        "retrieved_chunks": deduped,
-        "expanded_retrieved_chunks": deduped,
-        "retrieval_stage": "expanded",
-        "rerank_enabled": rerank_enabled_any,
-        "rerank_applied": rerank_applied_any,
-        "rerank_model": rerank_model,
-        "rerank_endpoint": rerank_endpoint,
-        "rerank_error": "; ".join(rerank_errors) if rerank_errors else None,
-        "retrieval_mode": retrieval_mode,
-        "candidate_k": candidate_k,
-        "leaf_retrieve_level": leaf_retrieve_level,
-        "auto_merge_enabled": auto_merge_enabled,
-        "auto_merge_applied": auto_merge_applied,
-        "auto_merge_threshold": auto_merge_threshold,
-        "auto_merge_replaced_chunks": auto_merge_replaced_chunks,
-        "auto_merge_steps": auto_merge_steps,
-    })
-    return {"docs": deduped, "context": context, "rag_trace": rag_trace}
+    unified_rerank_applied = False
+    if len(path_outputs) > 1 and deduped:
+        reranked_docs, unified_meta = await _arerank_documents(
+            query=original_question,
+            docs=deduped,
+            top_k=TOP_K,
+        )
+        final_docs = reranked_docs[:TOP_K]
+        unified_rerank_applied = True
+        rerank_enabled_any = rerank_enabled_any or bool(unified_meta.get("rerank_enabled"))
+        rerank_applied_any = rerank_applied_any or bool(unified_meta.get("rerank_applied"))
+        rerank_model = unified_meta.get("rerank_model") or rerank_model
+        rerank_endpoint = unified_meta.get("rerank_endpoint") or rerank_endpoint
+        if unified_meta.get("rerank_error"):
+            rerank_errors.append(f"unified:{unified_meta.get('rerank_error')}")
+        _emit_step(
+            "🎯",
+            "多路召回统一精排",
+            f"去重候选 {len(deduped)} -> Top {len(final_docs)}",
+        )
+    else:
+        final_docs = deduped[:TOP_K]
+
+    context = _format_docs(final_docs)
+    _emit_step("✅", f"扩展检索完成，共 {len(final_docs)} 个片段")
+    rag_trace = dict(state.get("rag_trace") or {})
+    rag_trace.update(
+        {
+            "expanded_query": state.get("expanded_query") or original_question,
+            "step_back_question": state.get("step_back_question", ""),
+            "step_back_answer": state.get("step_back_answer", ""),
+            "hypothetical_doc": state.get("hypothetical_doc", ""),
+            "expansion_type": strategy,
+            "retrieved_chunks": final_docs,
+            "expanded_retrieved_chunks": final_docs,
+            "retrieval_stage": "expanded",
+            "unified_rerank_applied": unified_rerank_applied,
+            "rerank_enabled": rerank_enabled_any,
+            "rerank_applied": rerank_applied_any,
+            "rerank_model": rerank_model,
+            "rerank_endpoint": rerank_endpoint,
+            "rerank_error": "; ".join(rerank_errors) if rerank_errors else None,
+            "retrieval_mode": retrieval_mode,
+            "candidate_k": candidate_k,
+            "leaf_retrieve_level": leaf_retrieve_level,
+            "auto_merge_enabled": auto_merge_enabled,
+            "auto_merge_applied": auto_merge_applied,
+            "auto_merge_threshold": auto_merge_threshold,
+            "auto_merge_replaced_chunks": auto_merge_replaced_chunks,
+            "auto_merge_steps": auto_merge_steps,
+        }
+    )
+    return {"docs": final_docs, "context": context, "rag_trace": rag_trace}
 
 
 def build_rag_graph():
@@ -390,7 +521,14 @@ def build_rag_graph():
     graph.add_node("retrieve_expanded", retrieve_expanded)
 
     graph.set_entry_point("retrieve_initial")
-    graph.add_edge("retrieve_initial", "grade_documents")
+    graph.add_conditional_edges(
+        "retrieve_initial",
+        _route_after_initial,
+        {
+            "rewrite_question": "rewrite_question",
+            "grade_documents": "grade_documents",
+        },
+    )
     graph.add_conditional_edges(
         "grade_documents",
         lambda state: state.get("route"),
@@ -407,8 +545,8 @@ def build_rag_graph():
 rag_graph = build_rag_graph()
 
 
-def run_rag_graph(question: str, *, collection_name: str) -> dict:
-    return rag_graph.invoke({
+def _build_initial_state(question: str, *, collection_name: str) -> RAGState:
+    return {
         "question": question,
         "query": question,
         "context": "",
@@ -421,4 +559,28 @@ def run_rag_graph(question: str, *, collection_name: str) -> dict:
         "step_back_answer": None,
         "hypothetical_doc": None,
         "rag_trace": None,
-    })
+    }
+
+
+async def arun_rag_graph(
+    question: str,
+    *,
+    collection_name: str,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run the self-reflective RAG graph asynchronously."""
+    initial_state = _build_initial_state(question, collection_name=collection_name)
+    if config is not None:
+        return await rag_graph.ainvoke(initial_state, config=config)
+    return await rag_graph.ainvoke(initial_state)
+
+
+def run_rag_graph(question: str, *, collection_name: str) -> dict[str, Any]:
+    """Synchronous wrapper around arun_rag_graph for legacy callers."""
+    coro = arun_rag_graph(question, collection_name=collection_name)
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        return executor.submit(asyncio.run, coro).result()
