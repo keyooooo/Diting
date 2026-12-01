@@ -6,25 +6,22 @@ import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from threading import Lock
-from dotenv import load_dotenv
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.models import User
 
-load_dotenv()
-
-SECRET_KEY = os.getenv("JWT_SECRET_KEY")
-if not SECRET_KEY:
-    raise RuntimeError("JWT_SECRET_KEY 环境变量未设置")
-ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
-ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("JWT_EXPIRE_MINUTES", "1440"))
-ADMIN_INVITE_CODE = os.getenv("ADMIN_INVITE_CODE", "")
-PBKDF2_ROUNDS = int(os.getenv("PASSWORD_PBKDF2_ROUNDS", "310000"))
+_settings = get_settings()
+SECRET_KEY = _settings.jwt_secret_key
+ALGORITHM = _settings.jwt_algorithm
+ACCESS_TOKEN_EXPIRE_MINUTES = _settings.jwt_expire_minutes
+ADMIN_INVITE_CODE = _settings.admin_invite_code
+PBKDF2_ROUNDS = _settings.password_pbkdf2_rounds
 
 # Dummy hash for timing blinding — prevents username enumeration via timing side-channel.
 # Generated once at module load with the same round count as real password hashes.

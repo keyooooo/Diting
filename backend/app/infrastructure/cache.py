@@ -1,18 +1,35 @@
-import logging
 import json
-import os
-from typing import Any, Optional, Dict, List
+import logging
+from typing import Any
 
 import redis
 
+from app.core.config import get_settings
+
 logger = logging.getLogger(__name__)
 
+
 class RedisCache:
-    def __init__(self):
-        self.redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
-        self.key_prefix = os.getenv("REDIS_KEY_PREFIX", "diting")
-        self.default_ttl = int(os.getenv("REDIS_CACHE_TTL_SECONDS", "300"))
-        self._client = None
+    def __init__(self) -> None:
+        settings = get_settings()
+        self.redis_url = settings.redis_url
+        self.key_prefix = settings.redis_key_prefix
+        self.default_ttl = settings.redis_cache_ttl_seconds
+        self._client: redis.Redis | None = None
+
+    def ping(self) -> bool:
+        """Check Redis connectivity for readiness probes."""
+        return bool(self._get_client().ping())
+
+    def close(self) -> None:
+        """Close underlying Redis client connection pool if initialized."""
+        if self._client is not None:
+            try:
+                self._client.close()
+            except Exception as exc:
+                logger.warning("Failed to close Redis client cleanly: %s", exc)
+            finally:
+                self._client = None
 
     def _get_client(self):
         '''
@@ -35,7 +52,7 @@ class RedisCache:
         '''
         return f"{self.key_prefix}:{key}"
 
-    def get_json(self, key: str) -> Optional[Any]:
+    def get_json(self, key: str) -> Any | None:
         """查询单条 JSON 数据"""
         try:
             value = self._get_client().get(self._key(key))
@@ -44,7 +61,7 @@ class RedisCache:
             logger.error(f"Redis get_json fail! key: {key}, error: {e}")
             return None
 
-    def set_json(self, key: str, value: Any, ttl: Optional[int] = None) -> None:
+    def set_json(self, key: str, value: Any, ttl: int | None = None) -> None:
         """写入单条 JSON 数据"""
         try:
             '''
@@ -55,7 +72,7 @@ class RedisCache:
         except Exception as e:
             logger.error(f"Redis set_json 失败, key: {key}, 错误: {str(e)}")
 
-    def mset_json(self, mapping: Dict[str, Any], ttl: Optional[int] = None) -> None:
+    def mset_json(self, mapping: dict[str, Any], ttl: int | None = None) -> None:
         """
         批量写入 JSON 数据到 Redis（使用 Pipeline 降低网络 RTT 开销）
         :param mapping: 键值对字典，例如 {"key1": value1, "key2": value2}
@@ -85,7 +102,7 @@ class RedisCache:
             # 在批量操作时，建议至少打印一行日志，否则线上 Redis 挂了你根本无从知晓。
             logger.error(f"Redis mset_json 批量写入失败: {str(e)}")
         
-    def mget_json(self, keys: List[str]) -> Dict[str, Any]:
+    def mget_json(self, keys: list[str]) -> dict[str, Any]:
         """
         原生的批量读取。
         传入一批 keys，一次性返回一个包含了所有命中缓存的字典。
