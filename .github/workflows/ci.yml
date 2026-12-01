@@ -29,7 +29,7 @@ jobs:
         run: uv sync --frozen --dev
 
       - name: Run Ruff lint
-        run: uv run ruff check backend/app/core/config.py backend/app/core/logging.py backend/app/core/exceptions.py backend/app/core/database.py backend/app/api/routes/health.py backend/app/main.py backend/tests
+        run: uv run ruff check backend/app backend/eval backend/test_langsmith_eval.py backend/tests
 
       - name: Run Pytest suite
         run: uv run pytest -v

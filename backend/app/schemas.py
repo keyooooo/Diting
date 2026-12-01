@@ -1,12 +1,12 @@
+
 from pydantic import BaseModel
-from typing import Optional, List
 
 
 class RegisterRequest(BaseModel):
     username: str
     password: str
-    role: Optional[str] = "user"
-    admin_code: Optional[str] = None
+    role: str | None = "user"
+    admin_code: str | None = None
 
 
 class LoginRequest(BaseModel):
@@ -28,67 +28,67 @@ class CurrentUserResponse(BaseModel):
 
 class ChatRequest(BaseModel):
     message: str
-    session_id: Optional[str] = "default_session"
-    kb_id: Optional[int] = None
+    session_id: str | None = "default_session"
+    kb_id: int | None = None
     enable_rag: bool = False
 
 
 class RetrievedChunk(BaseModel):
     filename: str
-    page_number: Optional[str | int] = None
-    text: Optional[str] = None
-    score: Optional[float] = None
-    rrf_rank: Optional[int] = None
-    rerank_score: Optional[float] = None
+    page_number: str | int | None = None
+    text: str | None = None
+    score: float | None = None
+    rrf_rank: int | None = None
+    rerank_score: float | None = None
 
 
 class RagTrace(BaseModel):
     tool_used: bool
     tool_name: str
-    query: Optional[str] = None
-    expanded_query: Optional[str] = None
-    step_back_question: Optional[str] = None
-    step_back_answer: Optional[str] = None
-    expansion_type: Optional[str] = None
-    hypothetical_doc: Optional[str] = None
-    retrieval_stage: Optional[str] = None
-    grade_score: Optional[str] = None
-    grade_route: Optional[str] = None
-    rewrite_needed: Optional[bool] = None
-    rewrite_strategy: Optional[str] = None
-    rewrite_query: Optional[str] = None
-    rerank_enabled: Optional[bool] = None
-    rerank_applied: Optional[bool] = None
-    rerank_model: Optional[str] = None
-    rerank_endpoint: Optional[str] = None
-    rerank_error: Optional[str] = None
-    retrieval_mode: Optional[str] = None
-    candidate_k: Optional[int] = None
-    leaf_retrieve_level: Optional[int] = None
-    auto_merge_enabled: Optional[bool] = None
-    auto_merge_applied: Optional[bool] = None
-    auto_merge_threshold: Optional[int] = None
-    auto_merge_replaced_chunks: Optional[int] = None
-    auto_merge_steps: Optional[int] = None
-    retrieved_chunks: Optional[List[RetrievedChunk]] = None
-    initial_retrieved_chunks: Optional[List[RetrievedChunk]] = None
-    expanded_retrieved_chunks: Optional[List[RetrievedChunk]] = None
+    query: str | None = None
+    expanded_query: str | None = None
+    step_back_question: str | None = None
+    step_back_answer: str | None = None
+    expansion_type: str | None = None
+    hypothetical_doc: str | None = None
+    retrieval_stage: str | None = None
+    grade_score: str | None = None
+    grade_route: str | None = None
+    rewrite_needed: bool | None = None
+    rewrite_strategy: str | None = None
+    rewrite_query: str | None = None
+    rerank_enabled: bool | None = None
+    rerank_applied: bool | None = None
+    rerank_model: str | None = None
+    rerank_endpoint: str | None = None
+    rerank_error: str | None = None
+    retrieval_mode: str | None = None
+    candidate_k: int | None = None
+    leaf_retrieve_level: int | None = None
+    auto_merge_enabled: bool | None = None
+    auto_merge_applied: bool | None = None
+    auto_merge_threshold: int | None = None
+    auto_merge_replaced_chunks: int | None = None
+    auto_merge_steps: int | None = None
+    retrieved_chunks: list[RetrievedChunk] | None = None
+    initial_retrieved_chunks: list[RetrievedChunk] | None = None
+    expanded_retrieved_chunks: list[RetrievedChunk] | None = None
 
 
 class ChatResponse(BaseModel):
     response: str
-    rag_trace: Optional[RagTrace] = None
+    rag_trace: RagTrace | None = None
 
 
 class MessageInfo(BaseModel):
     type: str
     content: str
     timestamp: str
-    rag_trace: Optional[RagTrace] = None
+    rag_trace: RagTrace | None = None
 
 
 class SessionMessagesResponse(BaseModel):
-    messages: List[MessageInfo]
+    messages: list[MessageInfo]
 
 
 class SessionInfo(BaseModel):
@@ -98,7 +98,7 @@ class SessionInfo(BaseModel):
 
 
 class SessionListResponse(BaseModel):
-    sessions: List[SessionInfo]
+    sessions: list[SessionInfo]
 
 
 class SessionDeleteResponse(BaseModel):
@@ -110,11 +110,11 @@ class DocumentInfo(BaseModel):
     filename: str
     file_type: str
     chunk_count: int
-    uploaded_at: Optional[str] = None
+    uploaded_at: str | None = None
 
 
 class DocumentListResponse(BaseModel):
-    documents: List[DocumentInfo]
+    documents: list[DocumentInfo]
 
 
 class DocumentUploadResponse(BaseModel):
@@ -145,10 +145,10 @@ class DocumentUploadJobResponse(BaseModel):
     message: str
     total_chunks: int = 0
     processed_chunks: int = 0
-    error: Optional[str] = None
+    error: str | None = None
     created_at: str
     updated_at: str
-    steps: List[UploadStepInfo]
+    steps: list[UploadStepInfo]
 
 
 class DocumentDeleteStartResponse(BaseModel):
@@ -169,7 +169,7 @@ class DocumentDeleteResponse(BaseModel):
 
 class KnowledgeBaseCreate(BaseModel):
     name: str
-    description: Optional[str] = ""
+    description: str | None = ""
 
 
 class KnowledgeBaseInfo(BaseModel):
@@ -181,4 +181,4 @@ class KnowledgeBaseInfo(BaseModel):
 
 
 class KnowledgeBaseListResponse(BaseModel):
-    knowledge_bases: List[KnowledgeBaseInfo]
+    knowledge_bases: list[KnowledgeBaseInfo]
