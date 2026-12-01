@@ -29,7 +29,7 @@ async def get_session_messages(session_id: str, current_user: User = Depends(get
         ]
         return SessionMessagesResponse(messages=messages)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @router.get("/sessions", response_model=SessionListResponse)
@@ -40,7 +40,7 @@ async def list_sessions(current_user: User = Depends(get_current_user)):
         sessions.sort(key=lambda x: x.updated_at, reverse=True)
         return SessionListResponse(sessions=sessions)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @router.delete("/sessions/{session_id}", response_model=SessionDeleteResponse)
@@ -54,4 +54,4 @@ async def delete_session(session_id: str, current_user: User = Depends(get_curre
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=str(e)) from e

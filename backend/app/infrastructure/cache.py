@@ -120,7 +120,7 @@ class RedisCache:
             raw_values = client.mget(real_keys)
             
             # 3. 重新组装回 Dict
-            for original_key, raw_val in zip(keys, raw_values):
+            for original_key, raw_val in zip(keys, raw_values, strict=False):
                 if raw_val:
                     try:
                         result[original_key] = json.loads(raw_val)
