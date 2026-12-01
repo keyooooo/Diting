@@ -1,92 +1,44 @@
-from typing import Optional
-import os
-import requests
-from dotenv import load_dotenv
+"""Agent tools (concurrency-safe, async-first, zero module-level mutable state)."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import httpx
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
-
-load_dotenv()
-
-AMAP_WEATHER_API = os.getenv("AMAP_WEATHER_API")
-AMAP_API_KEY = os.getenv("AMAP_API_KEY")
-
-_LAST_RAG_CONTEXT = None
-_KNOWLEDGE_TOOL_CALLS_THIS_TURN = 0
-_RAG_STEP_QUEUE = None  # asyncio.Queue, set by agent before streaming
-_RAG_STEP_LOOP = None   # asyncio loop, captured when setting queue
+from app.core.config import get_settings
 
 
-def _set_last_rag_context(context: dict):
-    global _LAST_RAG_CONTEXT
-    _LAST_RAG_CONTEXT = context
-
-
-def get_last_rag_context(clear: bool = True) -> Optional[dict]:
-    """获取最近一次 RAG 检索上下文，默认读取后清空。"""
-    global _LAST_RAG_CONTEXT
-    context = _LAST_RAG_CONTEXT
-    if clear:
-        _LAST_RAG_CONTEXT = None
-    return context
-
-
-def reset_tool_call_guards():
-    """每轮对话开始时重置工具调用计数。"""
-    global _KNOWLEDGE_TOOL_CALLS_THIS_TURN
-    _KNOWLEDGE_TOOL_CALLS_THIS_TURN = 0
-
-
-def set_rag_step_queue(queue):
-    """
-    设置 RAG 步骤队列，并捕获当前事件循环以便跨线程调度。
-    """
-    global _RAG_STEP_QUEUE, _RAG_STEP_LOOP
-    _RAG_STEP_QUEUE = queue
-    if queue:
-        import asyncio
-        try:
-            _RAG_STEP_LOOP = asyncio.get_running_loop()
-        except RuntimeError:
-            _RAG_STEP_LOOP = asyncio.get_event_loop()
-    else:
-        _RAG_STEP_LOOP = None
-
-
-def emit_rag_step(icon: str, label: str, detail: str = ""):
-    """
-    向队列发送一个 RAG 检索步骤。支持跨线程安全调用。
-    """
-    global _RAG_STEP_QUEUE, _RAG_STEP_LOOP
-    if _RAG_STEP_QUEUE is not None and _RAG_STEP_LOOP is not None:
-        step = {"icon": icon, "label": label, "detail": detail}
-        try:
-            if not _RAG_STEP_LOOP.is_closed():
-                _RAG_STEP_LOOP.call_soon_threadsafe(_RAG_STEP_QUEUE.put_nowait, step)
-        except Exception:
-            pass
-
-
-def get_current_weather(location: str, extensions: Optional[str] = "base") -> str:
+@tool
+async def get_current_weather(location: str, extensions: str | None = "base") -> str:
     """获取指定城市的实时或预报天气。location 必须是纯城市名（如"佛山""北京"）或行政区划代码（如440600），不要带省前缀。"""
     if not location:
         return "location参数不能为空"
     if extensions not in ("base", "all"):
         return "extensions参数错误，请输入base或all"
 
-    if not AMAP_WEATHER_API or not AMAP_API_KEY:
+    settings = get_settings()
+    weather_api = settings.amap_weather_api
+    api_key = settings.amap_api_key
+    if not weather_api or not api_key:
         return "天气服务未配置（缺少 AMAP_WEATHER_API 或 AMAP_API_KEY）"
 
     params = {
-        "key": AMAP_API_KEY,
+        "key": api_key,
         "city": location,
         "extensions": extensions,
         "output": "json",
     }
 
     try:
-        resp = requests.get(AMAP_WEATHER_API, params=params, timeout=10)
-        resp.raise_for_status()
-        data = resp.json()
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(weather_api, params=params)
+            resp.raise_for_status()
+            data = resp.json()
+
         if data.get("status") != "1":
             return f"查询失败：{data.get('info', '未知错误')}"
 
@@ -109,46 +61,66 @@ def get_current_weather(location: str, extensions: Optional[str] = "base") -> st
         if not forecasts:
             return f"未查询到 {location} 的天气预报数据"
         f0 = forecasts[0]
-        out = [f"【{f0.get('city', location)} 天气预报】", f"更新时间：{f0.get('reporttime', '未知')}", ""]
+        out = [
+            f"【{f0.get('city', location)} 天气预报】",
+            f"更新时间：{f0.get('reporttime', '未知')}",
+            "",
+        ]
         today = (f0.get("casts") or [])[0] if f0.get("casts") else {}
         out += [
             "今日天气：",
-            f"  白天：{today.get('dayweather','未知')}",
-            f"  夜间：{today.get('nightweather','未知')}",
-            f"  气温：{today.get('nighttemp','未知')}~{today.get('daytemp','未知')}℃",
+            f"  白天：{today.get('dayweather', '未知')}",
+            f"  夜间：{today.get('nightweather', '未知')}",
+            f"  气温：{today.get('nighttemp', '未知')}~{today.get('daytemp', '未知')}℃",
         ]
         return "\n".join(out)
 
-    except requests.exceptions.Timeout:
+    except httpx.TimeoutException:
         return "错误：请求天气服务超时"
-    except requests.exceptions.RequestException as e:
+    except httpx.HTTPError as e:
         return f"错误：天气服务请求失败 - {e}"
     except Exception as e:
         return f"错误：解析天气数据失败 - {e}"
 
 
 def create_search_knowledge_tool(collection_name: str):
-    """按 collection 创建知识库检索工具（闭包注入 collection_name）。"""
+    """按 collection 创建知识库检索工具（闭包注入 collection_name，通过 RunnableConfig 隔离每请求状态）。"""
 
     @tool("search_knowledge_base")
-    def search_knowledge_base(query: str) -> str:
+    async def search_knowledge_base(query: str, config: RunnableConfig) -> str:
         """Search for information in the knowledge base using hybrid retrieval (dense + sparse vectors)."""
-        global _KNOWLEDGE_TOOL_CALLS_THIS_TURN
-        if _KNOWLEDGE_TOOL_CALLS_THIS_TURN >= 1:
+        configurable = (config or {}).get("configurable", {}) if isinstance(config, dict) else {}
+        rag_runtime: dict[str, Any] | None = configurable.get("rag_runtime")
+        if not isinstance(rag_runtime, dict):
+            rag_runtime = {"tool_calls": 0, "rag_trace": None}
+
+        if rag_runtime.get("tool_calls", 0) >= 1:
             return (
                 "TOOL_CALL_LIMIT_REACHED: search_knowledge_base has already been called once in this turn. "
                 "Use the existing retrieval result and provide the final answer directly."
             )
-        _KNOWLEDGE_TOOL_CALLS_THIS_TURN += 1
+        rag_runtime["tool_calls"] = rag_runtime.get("tool_calls", 0) + 1
 
-        from app.rag.pipeline import run_rag_graph
+        import app.rag.pipeline as rag_pipeline
 
-        rag_result = run_rag_graph(query, collection_name=collection_name)
+        arun_rag_graph = getattr(rag_pipeline, "arun_rag_graph", None)
+        if callable(arun_rag_graph):
+            rag_result = await arun_rag_graph(
+                query,
+                collection_name=collection_name,
+                config=config,
+            )
+        else:
+            rag_result = await asyncio.to_thread(
+                rag_pipeline.run_rag_graph,
+                query,
+                collection_name=collection_name,
+            )
 
         docs = rag_result.get("docs", []) if isinstance(rag_result, dict) else []
-        rag_trace = rag_result.get("rag_trace", {}) if isinstance(rag_result, dict) else {}
+        rag_trace = rag_result.get("rag_trace") if isinstance(rag_result, dict) else None
         if rag_trace:
-            _set_last_rag_context({"rag_trace": rag_trace})
+            rag_runtime["rag_trace"] = rag_trace
 
         if not docs:
             return "No relevant documents found in the knowledge base."
