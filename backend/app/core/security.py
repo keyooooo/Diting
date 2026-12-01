@@ -1,10 +1,11 @@
 import base64
 import hashlib
 import hmac
+import logging
 import os
 import time
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from threading import Lock
 
 from fastapi import Depends, HTTPException, Request, status
@@ -14,7 +15,10 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
+from app.infrastructure.cache import cache
 from app.models import User
+
+logger = logging.getLogger(__name__)
 
 _settings = get_settings()
 SECRET_KEY = _settings.jwt_secret_key
@@ -41,22 +45,69 @@ def get_db():
 
 
 class RateLimiter:
-    """In-memory sliding-window rate limiter — swap to Redis for multi-process."""
+    """Redis-backed fixed-window rate limiter with in-memory sliding-window fallback."""
 
-    def __init__(self, max_attempts: int, window_seconds: int) -> None:
+    def __init__(
+        self,
+        max_attempts: int,
+        window_seconds: int,
+        key_prefix: str = "rate_limit",
+        max_local_keys: int = 10_000,
+    ) -> None:
         self._max = max_attempts
         self._window = window_seconds
+        self._key_prefix = key_prefix
+        self._max_local_keys = max_local_keys
         self._attempts: dict[str, list[float]] = defaultdict(list)
         self._lock = Lock()
+        self._last_prune = time.time()
+
+    def _prune_expired_locked(self, now: float) -> None:
+        cutoff = now - self._window
+        stale_keys = []
+        for k, timestamps in self._attempts.items():
+            fresh = [t for t in timestamps if t > cutoff]
+            if fresh:
+                self._attempts[k] = fresh
+            else:
+                stale_keys.append(k)
+        for k in stale_keys:
+            del self._attempts[k]
+        self._last_prune = now
+
+    def _is_limited_redis(self, key: str) -> bool | None:
+        try:
+            client = cache._get_client()
+            redis_key = cache._key(f"{self._key_prefix}:{key}")
+            count = client.incr(redis_key)
+            if count == 1:
+                client.expire(redis_key, self._window)
+            else:
+                ttl = client.ttl(redis_key)
+                if isinstance(ttl, int) and ttl < 0:
+                    client.expire(redis_key, self._window)
+            return int(count) > self._max
+        except Exception as exc:
+            logger.warning("Redis rate limiter unavailable, falling back to in-memory: %s", exc)
+            return None
 
     def is_limited(self, key: str) -> bool:
+        redis_result = self._is_limited_redis(key)
+        if redis_result is not None:
+            return redis_result
+
         now = time.time()
         with self._lock:
+            if (now - self._last_prune) >= self._window or len(self._attempts) > self._max_local_keys:
+                self._prune_expired_locked(now)
+
             cutoff = now - self._window
-            self._attempts[key] = [t for t in self._attempts[key] if t > cutoff]
-            if len(self._attempts[key]) >= self._max:
+            recent = [t for t in self._attempts[key] if t > cutoff]
+            if len(recent) >= self._max:
+                self._attempts[key] = recent
                 return True
-            self._attempts[key].append(now)
+            recent.append(now)
+            self._attempts[key] = recent
             return False
 
 
@@ -119,7 +170,7 @@ def get_password_hash(password: str) -> str:
 
 
 def create_access_token(username: str, role: str) -> str:
-    expire = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    expire = datetime.now(UTC) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     payload = {
         "sub": username,
         "role": role,
@@ -150,8 +201,8 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
         username = payload.get("sub")
         if not username:
             raise credentials_exception
-    except JWTError:
-        raise credentials_exception
+    except JWTError as err:
+        raise credentials_exception from err
 
     user = db.query(User).filter(User.username == username).first()
     if not user:

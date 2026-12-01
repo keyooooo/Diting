@@ -1,5 +1,5 @@
-from datetime import datetime, timezone
-from typing import Any, List, Optional
+from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import JSON, Text, UniqueConstraint
 from sqlalchemy import Column as SAColumn
@@ -11,13 +11,13 @@ from sqlmodel import Field, Relationship, SQLModel
 class User(SQLModel, table=True):
     __tablename__ = "users"
 
-    id: Optional[int] = Field(default=None, primary_key=True, index=True)
+    id: int | None = Field(default=None, primary_key=True, index=True)
     username: str = Field(max_length=100, unique=True, index=True)
     password_hash: str = Field(max_length=255)
     role: str = Field(default="user", max_length=20)
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
-    sessions: List["ChatSession"] = Relationship(
+    sessions: list["ChatSession"] = Relationship(
         back_populates="user",
         sa_relationship_kwargs={"cascade": "all, delete-orphan"},
     )
@@ -27,7 +27,7 @@ class ChatSession(SQLModel, table=True):
     __tablename__ = "chat_sessions"
     __table_args__ = (UniqueConstraint("user_id", "session_id", name="uq_user_session"),)
 
-    id: Optional[int] = Field(default=None, primary_key=True, index=True)
+    id: int | None = Field(default=None, primary_key=True, index=True)
     user_id: int = Field(
         sa_column=SAColumn(
             SAInteger,
@@ -38,11 +38,11 @@ class ChatSession(SQLModel, table=True):
     )
     session_id: str = Field(max_length=120, index=True)
     metadata_json: dict[str, Any] = Field(default_factory=dict, sa_column=SAColumn(JSON, nullable=False))
-    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
     user: "User" = Relationship(back_populates="sessions")
-    messages: List["ChatMessage"] = Relationship(
+    messages: list["ChatMessage"] = Relationship(
         back_populates="session",
         sa_relationship_kwargs={"cascade": "all, delete-orphan"},
     )
@@ -51,7 +51,7 @@ class ChatSession(SQLModel, table=True):
 class ChatMessage(SQLModel, table=True):
     __tablename__ = "chat_messages"
 
-    id: Optional[int] = Field(default=None, primary_key=True, index=True)
+    id: int | None = Field(default=None, primary_key=True, index=True)
     session_ref_id: int = Field(
         sa_column=SAColumn(
             SAInteger,
@@ -62,8 +62,8 @@ class ChatMessage(SQLModel, table=True):
     )
     message_type: str = Field(max_length=20)
     content: str = Field(sa_type=Text)
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    rag_trace: Optional[dict[str, Any]] = Field(default=None, sa_column=SAColumn(JSON, nullable=True))
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    rag_trace: dict[str, Any] | None = Field(default=None, sa_column=SAColumn(JSON, nullable=True))
 
     session: "ChatSession" = Relationship(back_populates="messages")
 
@@ -72,6 +72,7 @@ class ParentChunk(SQLModel, table=True):
     __tablename__ = "parent_chunks"
 
     chunk_id: str = Field(max_length=512, primary_key=True)
+    collection_name: str = Field(default="default", max_length=120, index=True)
     text: str = Field(sa_type=Text)
     filename: str = Field(max_length=255, index=True)
     file_type: str = Field(default="", max_length=50)
@@ -81,13 +82,29 @@ class ParentChunk(SQLModel, table=True):
     root_chunk_id: str = Field(default="", max_length=512)
     chunk_level: int = Field(default=0)
     chunk_idx: int = Field(default=0)
-    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class Document(SQLModel, table=True):
+    __tablename__ = "documents"
+    __table_args__ = (UniqueConstraint("collection_name", "filename", name="uq_collection_filename"),)
+
+    id: int | None = Field(default=None, primary_key=True, index=True)
+    kb_id: int | None = Field(default=None, index=True)
+    collection_name: str = Field(default="default", max_length=120, index=True)
+    filename: str = Field(max_length=255, index=True)
+    file_type: str = Field(default="", max_length=50)
+    file_path: str = Field(default="", max_length=1024)
+    leaf_chunk_count: int = Field(default=0)
+    parent_chunk_count: int = Field(default=0)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
 class KnowledgeBase(SQLModel, table=True):
     __tablename__ = "knowledge_bases"
 
-    id: Optional[int] = Field(default=None, primary_key=True, index=True)
+    id: int | None = Field(default=None, primary_key=True, index=True)
     name: str = Field(max_length=100, index=True)
     description: str = Field(default="", max_length=500)
     created_by: int = Field(
@@ -98,6 +115,6 @@ class KnowledgeBase(SQLModel, table=True):
             nullable=False,
         )
     )
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
     creator: "User" = Relationship()

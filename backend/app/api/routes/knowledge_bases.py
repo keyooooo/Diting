@@ -1,11 +1,18 @@
+import logging
+import shutil
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+from app.api.deps import _collection_name
+from app.core.config import get_settings
 from app.core.security import get_current_user, get_db, require_admin
+from app.models import Document, KnowledgeBase, User
 from app.rag.milvus_client import MilvusManager
-from app.models import KnowledgeBase, User
+from app.rag.parent_chunk_store import ParentChunkStore
 from app.schemas import KnowledgeBaseCreate, KnowledgeBaseInfo, KnowledgeBaseListResponse
 
+logger = logging.getLogger(__name__)
 milvus_manager = MilvusManager()
 
 router = APIRouter()
@@ -63,12 +70,38 @@ async def delete_knowledge_base(
     kb = db.query(KnowledgeBase).filter(KnowledgeBase.id == kb_id).first()
     if not kb:
         raise HTTPException(status_code=404, detail="知识库不存在")
-    db.delete(kb)
-    db.commit()
 
+    kb_name = kb.name
+    collection_name = _collection_name(kb_id)
+
+    # (b) Delete PG Document rows for this KB and the KB record itself
     try:
-        milvus_manager.drop_collection(f"kb_{kb_id}")
-    except Exception:
-        pass
+        db.query(Document).filter(Document.collection_name == collection_name).delete(synchronize_session=False)
+        db.delete(kb)
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        logger.warning("Failed to delete KB %s or its Document rows: %s", collection_name, exc)
+        raise
 
-    return {"message": f"知识库 {kb.name} 已删除"}
+    # (a) Drop Milvus collection
+    try:
+        milvus_manager.drop_collection(collection_name)
+    except Exception as exc:
+        logger.warning("Failed to drop Milvus collection %s during KB deletion: %s", collection_name, exc)
+
+    # (c) Delete ParentChunks (PostgreSQL + Redis cache)
+    try:
+        ParentChunkStore().delete_by_collection(collection_name, db_session=db)
+    except Exception as exc:
+        logger.warning("Failed to delete parent chunks for %s during KB deletion: %s", collection_name, exc)
+
+    # (d) Remove local upload directory if it exists
+    kb_upload_dir = get_settings().resolved_upload_dir / collection_name
+    if kb_upload_dir.exists():
+        try:
+            shutil.rmtree(kb_upload_dir)
+        except Exception as exc:
+            logger.warning("Failed to remove upload directory %s during KB deletion: %s", kb_upload_dir, exc)
+
+    return {"message": f"知识库 {kb_name} 已删除"}
