@@ -12,16 +12,19 @@ from langchain_huggingface import HuggingFaceEmbeddings
 
 load_dotenv()
 
+from app.core.config import get_settings
+
 # 本地化bm25的词表数据的存储路径默认路径
-_DEFAULT_STATE_PATH = Path(__file__).resolve().parent.parent / "data" / "bm25_state.json"
+_DEFAULT_STATE_PATH = get_settings().resolved_data_dir / "bm25_state.json"
 
 
 def _create_dense_embedder() -> HuggingFaceEmbeddings:
-    model_name = os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3")
-    device = os.getenv("EMBEDDING_DEVICE", "cpu")
+    settings = get_settings()
+    hf_home = settings.configure_model_cache_env()
     return HuggingFaceEmbeddings(
-        model_name=model_name,
-        model_kwargs={"device": device},
+        model_name=settings.embedding_model,
+        cache_folder=str(hf_home),
+        model_kwargs={"device": settings.embedding_device},
         encode_kwargs={"normalize_embeddings": True},
     )
 

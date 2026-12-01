@@ -5,17 +5,20 @@ build/
 dist/
 wheels/
 *.egg-info
+.pytest_cache/
+.ruff_cache/
+.coverage
 
 # Virtual environments
-.venv
-.env    
+.venv/
+.env
 
-#docker files
+# Docker persistent volumes
 volumes/
 
 # OS files
 .DS_Store
-data/
 
-# test
-tests/
+# Runtime data & local HuggingFace / Embedding models (never commit weights)
+data/
+models/
