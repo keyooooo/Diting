@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    env:
+      ENV: test
+      JWT_SECRET_KEY: ci-test-secret-key-at-least-32-chars-long
+      DATABASE_URL: sqlite:///./test_ci.db
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync dependencies (dev)
+        run: uv sync --frozen --dev
+
+      - name: Run Ruff lint
+        run: uv run ruff check backend/app/core/config.py backend/app/core/logging.py backend/app/core/exceptions.py backend/app/core/database.py backend/app/api/routes/health.py backend/app/main.py backend/tests
+
+      - name: Run Pytest suite
+        run: uv run pytest -v
