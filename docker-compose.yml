@@ -129,6 +129,8 @@ services:
       HF_HOME: /app/models/huggingface
       HUGGINGFACE_HUB_CACHE: /app/models/huggingface/hub
       SENTENCE_TRANSFORMERS_HOME: /app/models/huggingface
+      HF_ENDPOINT: ${HF_ENDPOINT:-https://hf-mirror.com}
+      HF_HUB_DISABLE_XET: "1"
     volumes:
       - ./data:/app/data
       - ./models/huggingface:/app/models/huggingface
